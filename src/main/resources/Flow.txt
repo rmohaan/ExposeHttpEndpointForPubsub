@@ -1,0 +1,201 @@
+I have service_account_credentials.json in my on-prem server from where I want to call the pubsub endpoint directly using https call and publish a message with base64 encoded payload in the request_topic. Post publishing, invoke a trigger in eventarc on the message publish event with  GCP workflow as target, in which add a step to receive the message and decode from base64 and send to VertexAI to get the inference. On the same step, receive the response from VertexAi and publish to pubsub on the response_topic which should be accessible via Http endpoint exposed by pubsub via service_account_credentials.json from on_prem server..
+
+Solution Proposal:
+
+You've described an advanced, but achievable architecture that involves:
+
+Calling Google Pub/Sub directly via HTTPS from an on-premise server using a service account.
+
+Triggering Eventarc on Pub/Sub message publish events.
+
+Executing a Cloud Workflow to decode the message, get inference from Vertex AI, and publish the result back to another Pub/Sub topic.
+
+Making the final response Pub/Sub message available via a Pub/Sub push subscription or Pub/Sub HTTP bridge (like Cloud Run or Pub/Sub API).
+
+✅ Step-by-step Architecture
+🔐 1. On-prem HTTPS Call to Publish to Pub/Sub
+Requirements:
+
+service_account_credentials.json (with Pub/Sub Publisher role on the topic).
+
+HTTPS POST to:
+
+https://pubsub.googleapis.com/v1/projects/PROJECT_ID/topics/REQUEST_TOPIC:publish
+Sample cURL with base64-encoded data:
+
+ACCESS_TOKEN=$(gcloud auth activate-service-account --key-file=service_account_credentials.json --quiet && \
+               gcloud auth print-access-token)
+
+curl -X POST \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "messages": [
+          {
+            "data": "BASE64_ENCODED_PAYLOAD"
+          }
+        ]
+      }' \
+  "https://pubsub.googleapis.com/v1/projects/PROJECT_ID/topics/REQUEST_TOPIC:publish"
+
+🔁 2. Trigger Eventarc on Message Publish to request_topic
+Eventarc setup:
+
+Trigger type: google.cloud.pubsub.topic.v1.messagePublished
+
+Source: pubsub.googleapis.com
+
+Topic: projects/PROJECT_ID/topics/request_topic
+
+Target: Workflow
+
+Create trigger (via CLI or Terraform):
+
+gcloud eventarc triggers create message-trigger \
+  --location=YOUR_REGION \
+  --destination-workflow=vertex-inference-workflow \
+  --event-filters="type=google.cloud.pubsub.topic.v1.messagePublished" \
+  --event-filters="subject=projects/PROJECT_ID/topics/request_topic"
+
+⚙️ 3. Workflow to Decode, Infer, and Publish to response_topic
+Workflow YAML (simplified):
+
+main:
+  steps:
+    - decodeMessage:
+        assign:
+          - decodedData: ${base64.decode(json.decode(event.data.message.data))}
+
+    - vertexInfer:
+        call: http.post
+        args:
+          url: https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/REGION/publishers/google/models/MODEL_ID:predict
+          headers:
+            Authorization: "Bearer ${auth.get_access_token()}"
+            Content-Type: "application/json"
+          body:
+            instances:
+              - ${decodedData}
+        result: inferenceResponse
+
+    - encodeAndPublish:
+        call: http.post
+        args:
+          url: https://pubsub.googleapis.com/v1/projects/PROJECT_ID/topics/response_topic:publish
+          headers:
+            Authorization: "Bearer ${auth.get_access_token()}"
+            Content-Type: "application/json"
+          body:
+            messages:
+              - data: ${base64.encode(json.encode(inferenceResponse.body))}
+
+🌐 4. On-prem Receive Inference via Pub/Sub
+Options:
+
+Use Pull Subscription and poll from on-prem with service account.
+
+Or, create Push Subscription to HTTP endpoint you expose (like Cloud Run or a secure web server).
+
+Or, read directly from Pub/Sub via REST API using service account.
+
+Sample cURL to Pull messages (manual polling):
+
+curl -X POST \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "maxMessages": 1
+      }' \
+  "https://pubsub.googleapis.com/v1/projects/PROJECT_ID/subscriptions/RESPONSE_SUB:pull"
+
+Then acknowledge:
+
+curl -X POST \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "ackIds": ["ACK_ID"]
+      }' \
+  "https://pubsub.googleapis.com/v1/projects/PROJECT_ID/subscriptions/RESPONSE_SUB:acknowledge"
+
+🔐 IAM Requirements Summary
+Service Account Permissions:
+
+Action	Permission Needed
+Publish to Pub/Sub	pubsub.topics.publish
+Workflow Execution	workflow.invoker via Eventarc
+Call Vertex AI	aiplatform.models.predict
+Read Pub/Sub Response	pubsub.subscriptions.pull, pubsub.subscriptions.acknowledge
+
+✅ Summary Workflow
+✅ On-prem encodes payload, uses HTTPS to publish to request_topic.
+
+✅ Eventarc triggers workflow on message publish.
+
+✅ Workflow:
+
+Decodes base64 payload
+
+Sends to Vertex AI for inference
+
+Encodes response
+
+Publishes to response_topic
+
+✅ On-prem pulls or receives from response_topic.
+
+Fully functional Workflow:
+
+main:
+  params: [event]
+  steps:
+
+    # Step 1: Decode Pub/Sub base64 message
+    - decodeMessage:
+        assign:
+          - encodedMessage: ${event.data.message.data}
+          - decodedJsonStr: ${base64.decode(encodedMessage)}
+          - decodedData: ${json.decode(decodedJsonStr)}
+
+    # Step 2: Get auth token for Vertex AI
+    - getAccessToken:
+        call: google.auth.get_access_token
+        result: accessToken
+
+    # Step 3: Call Vertex AI model for prediction
+    - callVertexAI:
+        call: http.post
+        args:
+          url: https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT_ID/locations/LOCATION/publishers/google/models/MODEL_ID:predict
+          headers:
+            Authorization: ${"Bearer " + accessToken.access_token}
+            Content-Type: application/json
+          body:
+            instances:
+              - ${decodedData}
+        result: vertexResponse
+
+    # Step 4: Prepare Vertex response for Pub/Sub
+    - prepareResponse:
+        assign:
+          - vertexPayload: ${vertexResponse.body}
+          - vertexPayloadEncoded: ${base64.encode(json.encode(vertexPayload))}
+
+    # Step 5: Publish Vertex AI response to response_topic
+    - publishResponse:
+        call: http.post
+        args:
+          url: https://pubsub.googleapis.com/v1/projects/PROJECT_ID/topics/response_topic:publish
+          headers:
+            Authorization: ${"Bearer " + accessToken.access_token}
+            Content-Type: application/json
+          body:
+            messages:
+              - data: ${vertexPayloadEncoded}
+        result: publishResult
+
+    # Step 6: Return success response
+    - returnResult:
+        return:
+          message: "Vertex AI inference complete. Result published to response_topic."
+          publishResult: ${publishResult}

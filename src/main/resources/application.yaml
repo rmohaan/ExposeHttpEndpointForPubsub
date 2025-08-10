@@ -1,0 +1,15 @@
+server:
+  port: 8080
+google:
+  cloud:
+    project-id: your-project-id
+    location: asia-south1
+    region: asia-south1
+    bucket-name: your-bucket-name
+  pubsub:
+    subscriber:
+      subscription-name: your-subscription-name
+      auto-create-subscription: true
+    publisher:
+      topic-name: your-topic-name
+      auto-create-topic: true
